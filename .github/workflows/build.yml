@@ -5,14 +5,11 @@ on:
   # Weekly rebuild so latest tracks coolsnowwolf/lede upstream.
   schedule:
     - cron: '17 3 * * 1'
-  # Rebuild when the build inputs in this repo change. The workflow file
-  # itself is deliberately not a trigger path.
+  # Everything lives in this file, so rebuilding on its change is enough.
   push:
     branches: [main]
     paths:
-      - 'scripts/**'
-      - 'overlay/**'
-      - 'container/**'
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: read
@@ -36,11 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Free disk space and install build dependencies
+      - name: Prepare the runner
         run: |
           df -h .
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
@@ -69,15 +62,78 @@ jobs:
           echo "LEDE_SHORT_SHA=$(git -C lede rev-parse --short HEAD)" >> "$GITHUB_ENV"
           git -C lede log -1 --oneline
 
-      - name: Configure (feeds, all LuCI themes, languages)
+      - name: Update and install feeds
+        working-directory: lede
         run: |
-          chmod +x scripts/configure.sh
-          scripts/configure.sh lede
-          # Rootfs overlay: register English in LuCI's language list and
-          # default to it on first boot (Chinese stays selectable).
-          mkdir -p lede/files
-          cp -a overlay/. lede/files/
-          chmod +x lede/files/etc/uci-defaults/98-luci-default-english
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure Arm SystemReady ARMv8 generic
+        working-directory: lede
+        run: |
+          # All LuCI themes the feeds provide, enumerated dynamically so new
+          # upstream themes are picked up automatically.
+          mapfile -t themes < <(
+            find feeds package -maxdepth 4 \( -type d -o -type l \) \
+              -name 'luci-theme-*' -printf '%f\n' | sort -u
+          )
+          test "${#themes[@]}" -gt 0
+          printf '%s\n' "${themes[@]}" > themes-selected.txt
+          echo "LuCI themes selected (${#themes[@]}): ${themes[*]}"
+
+          options=(
+            CONFIG_TARGET_armsr=y
+            CONFIG_TARGET_armsr_armv8=y
+            CONFIG_TARGET_armsr_armv8_DEVICE_generic=y
+            CONFIG_GRUB_EFI_IMAGES=y
+            CONFIG_TARGET_IMAGES_GZIP=y
+            CONFIG_TARGET_ROOTFS_SQUASHFS=y
+            CONFIG_TARGET_ROOTFS_TARGZ=y
+            CONFIG_TARGET_ROOTFS_PARTSIZE=1024
+            CONFIG_JSON_OVERVIEW_IMAGE_INFO=y
+            CONFIG_USE_APK=y
+            CONFIG_DEVEL=y
+            CONFIG_CCACHE=y
+            CONFIG_LUCI_LANG_zh_Hans=y
+            CONFIG_PACKAGE_luci=y
+            CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+            CONFIG_PACKAGE_luci-app-package-manager=y
+            CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y
+            CONFIG_PACKAGE_default-settings=y
+            CONFIG_PACKAGE_autocore-arm=y
+            CONFIG_PACKAGE_hysteria=y
+            CONFIG_PACKAGE_xray-core=y
+          )
+          for theme in "${themes[@]}"; do
+            options+=("CONFIG_PACKAGE_${theme}=y")
+          done
+          printf '%s\n' "${options[@]}" > .config
+          make defconfig
+          for option in "${options[@]}"; do
+            grep -Fx "$option" .config
+          done
+
+          # English is the factory default; Simplified Chinese language
+          # packs above keep Chinese selectable in LuCI.
+          sed -i -E 's/^([[:space:]]*option[[:space:]]+lang[[:space:]]+).*/\1en/' \
+            feeds/luci/modules/luci-base/root/etc/config/luci
+          grep -E '^[[:space:]]*option[[:space:]]+lang[[:space:]]+en$' \
+            feeds/luci/modules/luci-base/root/etc/config/luci
+
+          # English is built in, so no i18n package registers it in
+          # luci.languages; register it on first boot so it stays
+          # selectable after switching to Chinese.
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/98-luci-default-english <<'OVERLAY'
+          #!/bin/sh
+          uci -q batch <<-EOF
+          	set luci.languages.en='English'
+          	set luci.main.lang='en'
+          EOF
+          uci commit luci
+          exit 0
+          OVERLAY
+          chmod +x files/etc/uci-defaults/98-luci-default-english
 
       - name: Cache source downloads
         uses: actions/cache@v6
@@ -128,8 +184,6 @@ jobs:
           echo "Themes in manifest:"
           grep -E '^luci-theme-' "$manifest"
 
-          # Default LuCI language inside the rootfs must be English, and the
-          # overlay script that registers English must be present.
           tar -xzOf "$ROOTFS" ./etc/config/luci | \
             grep -E '^[[:space:]]*option[[:space:]]+lang[[:space:]]+en$'
           tar -tzf "$ROOTFS" | \
@@ -144,7 +198,12 @@ jobs:
             -u "${{ github.actor }}" --password-stdin
           mkdir -p rootfs-context
           cp "$ROOTFS" rootfs-context/rootfs.tar.gz
-          cp container/Dockerfile rootfs-context/Dockerfile
+          cat > rootfs-context/Dockerfile <<'DOCKERFILE'
+          FROM scratch
+          ADD rootfs.tar.gz /
+          EXPOSE 22 80 443
+          CMD ["/sbin/init"]
+          DOCKERFILE
           date_tag="$(date -u +%Y%m%d)-${{ github.run_number }}"
           docker buildx build \
             --platform linux/arm64 \
