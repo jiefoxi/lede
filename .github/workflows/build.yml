@@ -1,0 +1,192 @@
+name: Build LEDE armsr/armv8 rootfs
+
+on:
+  workflow_dispatch:
+  # Weekly rebuild so latest tracks coolsnowwolf/lede upstream.
+  schedule:
+    - cron: '17 3 * * 1'
+  # Rebuild when the build inputs in this repo change. The workflow file
+  # itself is deliberately not a trigger path.
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/**'
+      - 'overlay/**'
+      - 'container/**'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: lede-armsr-armv8-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/lede
+  ROOTFS: lede/bin/targets/armsr/armv8/openwrt-armsr-armv8-generic-rootfs.tar.gz
+
+jobs:
+  build:
+    name: Build LEDE armsr/armv8 generic and push rootfs to GHCR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Free disk space and install build dependencies
+        run: |
+          df -h .
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl dosfstools \
+            mtools device-tree-compiler fastjar file flex g++-multilib gawk \
+            gcc-multilib gettext genisoimage git gperf help2man intltool jq \
+            libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libnsl-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool llvm \
+            ninja-build p7zip-full patch pkgconf python3 python3-dev \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto \
+            xxd xz-utils zlib1g-dev zstd
+          sudo apt-get clean
+          df -h .
+
+      - name: Clone coolsnowwolf/lede
+        run: |
+          git clone --depth 1 https://github.com/coolsnowwolf/lede.git lede
+          echo "LEDE_SHA=$(git -C lede rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "LEDE_SHORT_SHA=$(git -C lede rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          git -C lede log -1 --oneline
+
+      - name: Configure (feeds, all LuCI themes, languages)
+        run: |
+          chmod +x scripts/configure.sh
+          scripts/configure.sh lede
+          # Rootfs overlay: register English in LuCI's language list and
+          # default to it on first boot (Chinese stays selectable).
+          mkdir -p lede/files
+          cp -a overlay/. lede/files/
+          chmod +x lede/files/etc/uci-defaults/98-luci-default-english
+
+      - name: Cache source downloads
+        uses: actions/cache@v6
+        with:
+          path: lede/dl
+          key: lede-armsr-armv8-dl-${{ hashFiles('lede/feeds.conf.default', 'lede/.config') }}
+          restore-keys: lede-armsr-armv8-dl-
+
+      - name: Cache ccache
+        uses: actions/cache@v6
+        with:
+          path: lede/.ccache
+          key: lede-armsr-armv8-ccache-${{ hashFiles('lede/feeds.conf.default', 'lede/.config') }}
+          restore-keys: lede-armsr-armv8-ccache-
+
+      - name: Download sources
+        working-directory: lede
+        run: |
+          export CURL_OPTIONS='--speed-limit 1024 --speed-time 60'
+          make -j"$(nproc)" download || make -j1 V=s download
+          find dl -size -1024c -exec ls -l {} \;
+
+      - name: Build firmware
+        working-directory: lede
+        run: |
+          set -o pipefail
+          make -j"$(($(nproc) + 1))" 2>&1 | tee ../build.log || \
+            make -j1 V=s 2>&1 | tee -a ../build.log
+
+      - name: Verify rootfs tarball
+        run: |
+          set -euo pipefail
+          test -s "$ROOTFS"
+          ls -lh "$ROOTFS"
+          sha256sum "$ROOTFS" | tee rootfs.sha256
+
+          manifest=lede/bin/targets/armsr/armv8/openwrt-armsr-armv8-generic.manifest
+          test -s "$manifest"
+          grep -q '^hysteria - ' "$manifest"
+          grep -q '^xray-core - ' "$manifest"
+          grep -q '^luci-i18n-base-zh-cn - ' "$manifest"
+          while read -r theme; do
+            grep -q "^${theme} - " "$manifest" || {
+              echo "::error::Theme missing from manifest: $theme" >&2
+              exit 1
+            }
+          done < lede/themes-selected.txt
+          echo "Themes in manifest:"
+          grep -E '^luci-theme-' "$manifest"
+
+          # Default LuCI language inside the rootfs must be English, and the
+          # overlay script that registers English must be present.
+          tar -xzOf "$ROOTFS" ./etc/config/luci | \
+            grep -E '^[[:space:]]*option[[:space:]]+lang[[:space:]]+en$'
+          tar -tzf "$ROOTFS" | \
+            grep -Fx './etc/uci-defaults/98-luci-default-english'
+
+      - name: Push rootfs to GHCR as a linux/arm64 scratch image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io \
+            -u "${{ github.actor }}" --password-stdin
+          mkdir -p rootfs-context
+          cp "$ROOTFS" rootfs-context/rootfs.tar.gz
+          cp container/Dockerfile rootfs-context/Dockerfile
+          date_tag="$(date -u +%Y%m%d)-${{ github.run_number }}"
+          docker buildx build \
+            --platform linux/arm64 \
+            --push \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=$LEDE_SHA" \
+            --label "org.opencontainers.image.description=LEDE (coolsnowwolf/lede) armsr/armv8 generic rootfs with all LuCI themes; LuCI defaults to English, Simplified Chinese selectable" \
+            -t "$IMAGE:latest" \
+            -t "$IMAGE:$date_tag" \
+            -t "$IMAGE:sha-$LEDE_SHORT_SHA" \
+            rootfs-context
+          {
+            echo "### LEDE armsr/armv8 rootfs"
+            echo
+            echo "- Source: coolsnowwolf/lede @ \`$LEDE_SHA\`"
+            echo "- Image: \`$IMAGE:latest\`, \`$IMAGE:$date_tag\`, \`$IMAGE:sha-$LEDE_SHORT_SHA\` (linux/arm64, FROM scratch)"
+            echo "- Rootfs: \`openwrt-armsr-armv8-generic-rootfs.tar.gz\`"
+            cat rootfs.sha256
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload rootfs tarball artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: lede-armsr-armv8-rootfs
+          path: |
+            ${{ env.ROOTFS }}
+            lede/bin/targets/armsr/armv8/openwrt-armsr-armv8-generic.manifest
+            lede/.config
+            lede/themes-selected.txt
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lede-armsr-armv8-diagnostics-${{ github.run_number }}.${{ github.run_attempt }}
+          path: |
+            lede/.config
+            lede/themes-selected.txt
+            lede/logs/
+            build.log
+          include-hidden-files: true
+          if-no-files-found: warn
