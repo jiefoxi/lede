@@ -210,7 +210,7 @@ jobs:
             --push \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.revision=$LEDE_SHA" \
-            --label "org.opencontainers.image.description=LEDE (coolsnowwolf/lede) armsr/armv8 generic rootfs with all LuCI themes; LuCI defaults to English, Simplified Chinese selectable" \
+            --label "org.opencontainers.image.description=LEDE (coolsnowwolf/lede) armsr/armv8 generic rootfs" \
             -t "$IMAGE:latest" \
             -t "$IMAGE:$date_tag" \
             -t "$IMAGE:sha-$LEDE_SHORT_SHA" \
